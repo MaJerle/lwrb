@@ -2,6 +2,8 @@
 
 ## Develop
 
+## v3.4.1
+
 - Improve `lwrb_find` search speed, use `memchr` to skip start positions that cannot match
 - Improve `lwrb_find` code readability and documentation
 
