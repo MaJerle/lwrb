@@ -2,6 +2,9 @@
 
 ## Develop
 
+- Improve `lwrb_find` search speed, use `memchr` to skip start positions that cannot match
+- Improve `lwrb_find` code readability and documentation
+
 ## v3.4.0
 
 - Add `lwrb_write_byte` and `lwrb_read_byte` for single-byte access without parameter checks

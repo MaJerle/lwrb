@@ -34,13 +34,21 @@
 #include "lwrb/lwrb.h"
 
 /* Memory set, copy and search functions */
-#define BUF_MEMSET      memset
-#define BUF_MEMCPY      memcpy
-#define BUF_MEMCHR      memchr
+#define BUF_MEMSET          memset
+#define BUF_MEMCPY          memcpy
+#define BUF_MEMCHR          memchr
 
-#define BUF_IS_VALID(b) ((b) != NULL && (b)->buff != NULL && (b)->size > 0)
-#define BUF_MIN(x, y)   ((x) < (y) ? (x) : (y))
-#define BUF_MAX(x, y)   ((x) > (y) ? (x) : (y))
+/**
+ * \brief           Minimum number of start positions left to check, for lwrb_find to use memchr.
+ *                  With fewer positions left, function call overhead is assumed to cost more than advancing one by one.
+ *
+ * This is a heuristic value. It only affects speed, never the search result.
+ */
+#define BUF_FIND_MEMCHR_MIN 16
+
+#define BUF_IS_VALID(b)     ((b) != NULL && (b)->buff != NULL && (b)->size > 0)
+#define BUF_MIN(x, y)       ((x) < (y) ? (x) : (y))
+#define BUF_MAX(x, y)       ((x) > (y) ? (x) : (y))
 #define BUF_SEND_EVT(b, type, bp)                                                                                      \
     do {                                                                                                               \
         if ((b)->evt_fn != NULL) {                                                                                     \
@@ -786,14 +794,16 @@ lwrb_advance(lwrb_t* buff, lwrb_sz_t len) {
  * \param           buff: Ring buffer to search for needle in
  * \param           bts: Constant byte array sequence to search for in a buffer
  * \param           len: Length of the \arg bts array
- * \param           start_offset: Start offset in the buffer
- * \param           found_idx: Pointer to variable to write index in array where bts has been found
+ * \param           start_offset: Start offset in the buffer to start the search from.
+ *                          We skip any bytes before this offset.
+ * \param           found_idx: Pointer to variable to write index in array where bts has been found.
+ *                      Index is relative to the read pointer, not to \arg start_offset.
  *                      Must not be set to `NULL`
  * \return          `1` if \arg bts found, `0` otherwise
  */
 uint8_t
 lwrb_find(const lwrb_t* buff, const void* bts, lwrb_sz_t len, lwrb_sz_t start_offset, lwrb_sz_t* found_idx) {
-    lwrb_sz_t full = 0, pos = 0, remaining = 0;
+    lwrb_sz_t full = 0, search_start_pos = 0, remaining = 0;
     const uint8_t* needle = bts;
 
     if (!BUF_IS_VALID(buff) || needle == NULL || len == 0 || found_idx == NULL) {
@@ -801,37 +811,63 @@ lwrb_find(const lwrb_t* buff, const void* bts, lwrb_sz_t len, lwrb_sz_t start_of
     }
     *found_idx = 0;
 
-    full = lwrb_get_full(buff);
     /* Verify initial conditions */
+    full = lwrb_get_full(buff);
     if (start_offset > full || len > (full - start_offset)) {
         return 0;
     }
 
-    /* Get actual buffer read pointer for this search */
-    pos = LWRB_LOAD(buff->r_ptr, memory_order_relaxed);
-    pos = start_offset >= buff->size - pos ? start_offset - (buff->size - pos) : pos + start_offset;
+    /* Get the current position and advance by the start offset, wrapping at the end of buffer memory.
+        Start pos holds the array read position, not the index from read pointer */
+    search_start_pos = LWRB_LOAD(buff->r_ptr, memory_order_relaxed);
+    search_start_pos = (start_offset >= (buff->size - search_start_pos))
+                           ? (start_offset - (buff->size - search_start_pos))
+                           : (search_start_pos + start_offset);
+
+    /* Number of start positions left to check, including the current one */
     remaining = full - start_offset - len + 1;
 
+    /* Each iteration checks one start position. If there is no match, it decides how far to move the start */
     while (remaining > 0) {
-        lwrb_sz_t p = pos, j = 0, skip = 1;
-        while (buff->buff[p] == needle[j]) {
-            if (++j == len) {
+        lwrb_sz_t r_ptr = search_start_pos, n_idx = 0, skip = 1;
+
+        /* Simple byte by byte comparison, on failure, keep the indexes as they are, which are used later */
+        while (buff->buff[r_ptr] == needle[n_idx]) {
+            if (++n_idx == len) {
                 *found_idx = start_offset;
                 return 1;
             }
-            if (++p == buff->size) {
-                p = 0;
+            if (++r_ptr == buff->size) {
+                r_ptr = 0;
             }
         }
 
-        /* A later match also needs needle[j] at offset j. Search only the
-         * contiguous bytes after the mismatch, then retry at the wrap point. */
-        if (remaining >= 16 && p + 1 < buff->size && buff->buff[p + 1] != needle[j]) {
-            lwrb_sz_t span = BUF_MIN(remaining, buff->size - p);
-            const uint8_t* hit = BUF_MEMCHR(&buff->buff[p + 1], needle[j], span - 1);
-            skip = hit != NULL ? (lwrb_sz_t)(hit - &buff->buff[p]) : span;
+        /*
+         * We did not find a match at this start position, comparison failed at needle[n_idx].
+         * Any later match must also have the needle[n_idx] byte, n_idx bytes after its start.
+         *
+         * Try to find the next occurrence of needle[n_idx] in the buffer memory and if found,
+         * move the start by the distance between the mismatch (r_ptr) and the new hit.
+         *
+         * We do the following:
+         *
+         * - Define max search length, so that we don't overshoot the remaining start positions or buffer memory.
+         * - Use BUF_MEMCHR to find the next occurrence of the mismatched byte within the defined span.
+         * - Calculate the skip distance based on the found position, or use the full span if not found.
+         *      In that case, search continues after the wrap, or ends if no start positions are left.
+         *
+         * This block only runs when the remaining is greater than or equal to BUF_FIND_MEMCHR_MIN,
+         * or else we skip it and we skip the search by only 1 position at a time.
+         */
+        if (remaining >= BUF_FIND_MEMCHR_MIN && (r_ptr + 1) < buff->size && buff->buff[r_ptr + 1] != needle[n_idx]) {
+            lwrb_sz_t span = BUF_MIN(remaining, buff->size - r_ptr);
+            const uint8_t* hit = BUF_MEMCHR(&buff->buff[r_ptr + 1], needle[n_idx], span - 1);
+            skip = (hit != NULL) ? (lwrb_sz_t)(hit - &buff->buff[r_ptr]) : span;
         }
-        pos = skip >= buff->size - pos ? skip - (buff->size - pos) : pos + skip;
+
+        /* Move to the next start position and wrap at the end of buffer memory */
+        search_start_pos = (skip >= (buff->size - search_start_pos)) ? (skip - (buff->size - search_start_pos))
+                                                                     : (search_start_pos + skip);
         start_offset += skip;
         remaining -= skip;
     }
