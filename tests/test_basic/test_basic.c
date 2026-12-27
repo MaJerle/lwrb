@@ -1,5 +1,5 @@
-#include <stdio.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 #include "lwrb/lwrb.h"
 
@@ -249,6 +249,63 @@ test_run(void) {
         found_idx = 99;
         if (lwrb_find(&search_buff, "1", ULONG_MAX, 1, &found_idx) != 0 || found_idx != 0) {
             printf("Overflowing search length was accepted\r\n");
+            retval = -1;
+        }
+    }
+
+    /* Extended lwrb_find coverage: multi-segment wrap, wrap-spanning needle, single-byte, repeated prefixes */
+    {
+        uint8_t storage[65];
+        uint8_t payload[64];
+        lwrb_t srb;
+        lwrb_sz_t idx = 99;
+
+        lwrb_init(&srb, storage, sizeof(storage));
+        srb.r_ptr = 50;
+        srb.w_ptr = 50;
+        memset(payload, 'A', sizeof(payload));
+        /* Wrap boundary in logical coordinates is at offset 65 - 50 = 15 */
+        memcpy(payload + 13, "WXYQZ", 5); /* Spans physical [63, 64, 0, 1, 2] */
+        memcpy(payload + 30, "AAAB", 4);  /* Exercises a mismatch after a common prefix */
+        memcpy(payload + 50, "\r\n", 2);  /* 2-byte delimiter in segment 2 */
+        memcpy(payload + 60, "AAAB", 4);  /* Duplicate later match to verify earliest */
+        payload[40] = 'C';                /* Repeated first and last bytes around a distinct middle byte */
+        lwrb_write(&srb, payload, sizeof(payload));
+
+        if (lwrb_find(&srb, "ACA", 3, 0, &idx) != 1 || idx != 39) {
+            printf("Middle-byte search failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "WXYQZ", 5, 0, &idx) != 1 || idx != 13) {
+            printf("Wrap-spanning lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "WXYRZ", 5, 0, &idx) != 0 || idx != 0) {
+            printf("Wrap-spanning mismatch lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "AAAB", 4, 0, &idx) != 1 || idx != 30) {
+            printf("Repeated prefix lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "AAAB", 4, 31, &idx) != 1 || idx != 60) {
+            printf("Repeated prefix with start_offset failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "\r\n", 2, 0, &idx) != 1 || idx != 50) {
+            printf("2-byte wrapped lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "\n", 1, 0, &idx) != 1 || idx != 51) {
+            printf("1-byte wrapped lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "WXYQ!", 5, 0, &idx) != 0 || idx != 0) {
+            printf("Wrap-spanning mismatch lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
+            retval = -1;
+        }
+        if (lwrb_find(&srb, "WXZ", 3, 0, &idx) != 0 || idx != 0) {
+            printf("Middle-byte mismatch lwrb_find failed (idx=%lu)\r\n", (unsigned long)idx);
             retval = -1;
         }
     }
