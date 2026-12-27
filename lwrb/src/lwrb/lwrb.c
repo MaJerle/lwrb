@@ -33,9 +33,10 @@
  */
 #include "lwrb/lwrb.h"
 
-/* Memory set and copy functions */
+/* Memory set, copy and search functions */
 #define BUF_MEMSET      memset
 #define BUF_MEMCPY      memcpy
+#define BUF_MEMCHR      memchr
 
 #define BUF_IS_VALID(b) ((b) != NULL && (b)->buff != NULL && (b)->size > 0)
 #define BUF_MIN(x, y)   ((x) < (y) ? (x) : (y))
@@ -792,8 +793,7 @@ lwrb_advance(lwrb_t* buff, lwrb_sz_t len) {
  */
 uint8_t
 lwrb_find(const lwrb_t* buff, const void* bts, lwrb_sz_t len, lwrb_sz_t start_offset, lwrb_sz_t* found_idx) {
-    lwrb_sz_t full = 0, r_ptr = 0, buff_r_ptr = 0, max_x = 0;
-    uint8_t found = 0;
+    lwrb_sz_t full = 0, pos = 0, remaining = 0;
     const uint8_t* needle = bts;
 
     if (!BUF_IS_VALID(buff) || needle == NULL || len == 0 || found_idx == NULL) {
@@ -808,32 +808,32 @@ lwrb_find(const lwrb_t* buff, const void* bts, lwrb_sz_t len, lwrb_sz_t start_of
     }
 
     /* Get actual buffer read pointer for this search */
-    buff_r_ptr = LWRB_LOAD(buff->r_ptr, memory_order_relaxed);
+    pos = LWRB_LOAD(buff->r_ptr, memory_order_relaxed);
+    pos = start_offset >= buff->size - pos ? start_offset - (buff->size - pos) : pos + start_offset;
+    remaining = full - start_offset - len + 1;
 
-    /* Max number of for loops is buff_full - input_len - start_offset of buffer length */
-    max_x = full - len;
-    for (lwrb_sz_t skip_x = start_offset; !found && skip_x <= max_x; ++skip_x) {
-        found = 1; /* Found by default */
-
-        /* Prepare the starting point for reading */
-        r_ptr = buff_r_ptr + skip_x;
-        if (r_ptr >= buff->size) {
-            r_ptr -= buff->size;
-        }
-
-        /* Search in the buffer */
-        for (lwrb_sz_t idx = 0; idx < len; ++idx) {
-            if (buff->buff[r_ptr] != needle[idx]) {
-                found = 0;
-                break;
+    while (remaining > 0) {
+        lwrb_sz_t p = pos, j = 0, skip = 1;
+        while (buff->buff[p] == needle[j]) {
+            if (++j == len) {
+                *found_idx = start_offset;
+                return 1;
             }
-            if (++r_ptr >= buff->size) {
-                r_ptr = 0;
+            if (++p == buff->size) {
+                p = 0;
             }
         }
-        if (found) {
-            *found_idx = skip_x;
+
+        /* A later match also needs needle[j] at offset j. Search only the
+         * contiguous bytes after the mismatch, then retry at the wrap point. */
+        if (remaining >= 16 && p + 1 < buff->size && buff->buff[p + 1] != needle[j]) {
+            lwrb_sz_t span = BUF_MIN(remaining, buff->size - p);
+            const uint8_t* hit = BUF_MEMCHR(&buff->buff[p + 1], needle[j], span - 1);
+            skip = hit != NULL ? (lwrb_sz_t)(hit - &buff->buff[p]) : span;
         }
+        pos = skip >= buff->size - pos ? skip - (buff->size - pos) : pos + skip;
+        start_offset += skip;
+        remaining -= skip;
     }
-    return found;
+    return 0;
 }
