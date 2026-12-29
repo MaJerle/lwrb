@@ -28,8 +28,6 @@ include(${TEST_CMAKE_FILE_NAME})
 add_subdirectory("../lwrb" lwrb)
 target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC lwrb)
 target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC lwrb_ex)
-target_compile_definitions(lwrb PUBLIC LWRB_DEV)
-target_compile_definitions(lwrb_ex PUBLIC LWRB_DEV)
 
 # Add test
 add_test(NAME Test COMMAND $<TARGET_FILE:${CMAKE_PROJECT_NAME}>)
